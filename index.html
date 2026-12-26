@@ -41,6 +41,9 @@ header button { width: 46px; margin: 0; padding: 0; }
 .card { background: var(--field); border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-top: 12px; }
 .card p { margin: 0 0 4px; overflow-wrap: anywhere; }
 .key { font: 600 14px/1.5 ui-monospace, Menlo, Consolas, monospace; color: var(--outfg); background: var(--out); border: 1px solid var(--outline); border-radius: 8px; padding: 10px; margin: 8px 0 0; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
+.qr { text-align: center; }
+.note-send { margin-top: 10px; }
+.qr canvas { width: 100%; max-width: 260px; height: auto; margin-top: 12px; border-radius: 8px; }
 .note { color: var(--warn); overflow-wrap: anywhere; white-space: pre-line; }
 .bad { color: var(--bad); overflow-wrap: anywhere; white-space: pre-line; }
 .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0; }
@@ -96,7 +99,13 @@ dd { margin: 0; overflow-wrap: anywhere; }
     <option value="168">៧ ថ្ងៃ</option><option value="720">៣០ ថ្ងៃ</option><option value="2160">៩០ ថ្ងៃ</option>
     <option value="8760">៣៦៥ ថ្ងៃ</option><option value="876000">Lifetime (រហូត)</option>
   </select>
-  <button id="generate" type="button" class="main">៣. បង្កើត Key</button>
+  <label for="idle">៣. Google Authenticator៖ សួរលេខកូដពេលមិនប្រើកម្មវិធី</label>
+  <select id="idle">
+    <option value="1">១ ថ្ងៃ</option><option value="3">៣ ថ្ងៃ</option><option value="7">៧ ថ្ងៃ</option><option value="15">១៥ ថ្ងៃ</option>
+    <option value="30" selected>៣០ ថ្ងៃ</option><option value="60">៦០ ថ្ងៃ</option><option value="90">៩០ ថ្ងៃ</option>
+  </select>
+  <p class="small" id="idleNote"></p>
+  <button id="generate" type="button" class="main">៤. បង្កើត Key</button>
   <p id="error" class="bad" role="alert"></p>
   <div id="output" aria-live="polite"></div>
 
@@ -111,6 +120,6 @@ dd { margin: 0; overflow-wrap: anywhere; }
   <div id="history"></div>
   <div class="row"><button id="export" type="button">នាំចេញ Excel (CSV)</button><button id="delete" type="button" class="danger">លុបប្រវត្តិ</button></div>
 </main>
-<script src="app.js?v=3"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>

@@ -157,13 +157,149 @@ const two = n => String(n).padStart(2, '0');
 const stamp = d => `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}${two(d.getHours())}`;
 const readable = d => `${two(d.getDate())}-${two(d.getMonth() + 1)}-${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}`;
 
-async function makeKey(sign, hwid, expiry, gmail, phone, telegram) {
+const DEFAULT_IDLE_DAYS = 30;
+const idleDays = key => Number((/^A5-[0-9A-F]{16}-\d{10}-(\d{2})-/.exec(key) || [])[1] || DEFAULT_IDLE_DAYS);
+
+async function makeKey(sign, hwid, expiry, gmail, phone, telegram, days) {
   const full = Boolean(gmail && phone && telegram);
-  const head = `${full ? 'A4' : gmail ? 'A3' : 'A2'}-${hwid}-${expiry}`;
+  // A5 តែពេលចំនួនថ្ងៃមិនមែន 30 ដូច្នេះ Key ធម្មតានៅប្រើបានក្នុង v1.11.0
+  const head = full && days !== DEFAULT_IDLE_DAYS ? `A5-${hwid}-${expiry}-${two(days)}`
+    : `${full ? 'A4' : gmail ? 'A3' : 'A2'}-${hwid}-${expiry}`;
   return `${head}-${await sign(full ? [head, gmail, phone, telegram].join('|') : gmail ? `${head}-${gmail}` : head)}`;
 }
 
 const makeReset = async (sign, hwid, challenge) => 'RC-' + await sign(`RESET-${hwid}-${challenge}`);
+
+// ─── QR Google Authenticator ───
+
+// គណនាពី Key ដូច authenticator_secret ក្នុង license_key.py ដូច្នេះកម្មវិធីទទួលលេខកូដពី QR នេះ
+async function authenticatorSecret(key) {
+  if (!/^A[2-5]-[0-9A-F]{16}-\d{10}(-\d{2})?-[A-Z2-7]{103}$/.test(key)) return '';
+  const hmac = await crypto.subtle.importKey('raw', bytes('A2 Google Authenticator'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return base32(new Uint8Array(await crypto.subtle.sign('HMAC', hmac, bytes(key))).slice(0, 20));
+}
+
+function authenticatorUri(secret, account) {
+  const issuer = encodeURIComponent('YouTube Downloader 2026');
+  return `otpauth://totp/${issuer}:${encodeURIComponent(account).replace(/%40/g, '@')}?secret=${secret}&issuer=${issuer}`;
+}
+
+// QR Code (byte mode, កម្រិតកែកំហុស M, version 1-15) គូរក្នុងទូរស័ព្ទ មិនផ្ញើទៅ Website ណាទេ
+const QR_ECC = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24];
+const QR_BLOCKS = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10];
+
+function gfMultiply(a, b) {
+  let product = 0;
+  for (let i = 7; i >= 0; i--) product = product << 1 ^ (product >> 7) * 0x11d ^ (b >> i & 1) * a;
+  return product;
+}
+
+function reedSolomon(data, degree) {
+  const divisor = Array(degree).fill(0);
+  divisor[degree - 1] = 1;
+  for (let i = 0, root = 1; i < degree; i++, root = gfMultiply(root, 2)) {
+    for (let j = 0; j < degree; j++) divisor[j] = gfMultiply(divisor[j], root) ^ (j + 1 < degree ? divisor[j + 1] : 0);
+  }
+  const rest = Array(degree).fill(0);
+  for (const byte of data) {
+    const factor = byte ^ rest.shift();
+    rest.push(0);
+    divisor.forEach((d, i) => { rest[i] ^= gfMultiply(d, factor); });
+  }
+  return rest;
+}
+
+function qrMatrix(text) {
+  const data = [...bytes(text)];
+  const rawBytes = v => {
+    const align = v > 1 ? Math.floor(v / 7) + 2 : 0;
+    return ((16 * v + 128) * v + 64 - (align ? (25 * align - 10) * align - 55 : 0) - (v >= 7 ? 36 : 0)) >> 3;
+  };
+  let version = 1;
+  while (version <= 15 && data.length + (version < 10 ? 2 : 3) > rawBytes(version) - QR_ECC[version - 1] * QR_BLOCKS[version - 1]) version++;
+  if (version > 15) throw new Error('ទិន្នន័យ QR វែងពេក');
+  const ecc = QR_ECC[version - 1], blockCount = QR_BLOCKS[version - 1], total = rawBytes(version);
+
+  let bits = '0100' + data.length.toString(2).padStart(version < 10 ? 8 : 16, '0') + data.map(b => b.toString(2).padStart(8, '0')).join('') + '0000';
+  bits = bits.padEnd(Math.ceil(bits.length / 8) * 8, '0').slice(0, (total - ecc * blockCount) * 8);
+  const words = bits.match(/.{8}/g).map(b => parseInt(b, 2));
+  for (let pad = 0xec; words.length < total - ecc * blockCount; pad ^= 0xec ^ 0x11) words.push(pad);
+
+  const short = Math.floor(total / blockCount) - ecc, shortBlocks = blockCount - total % blockCount;
+  const blocksData = [], blocksEcc = [];
+  for (let i = 0, at = 0; i < blockCount; i++) {
+    const part = words.slice(at, at += short + (i >= shortBlocks ? 1 : 0));
+    blocksData.push(part);
+    blocksEcc.push(reedSolomon(part, ecc));
+  }
+  const stream = [];
+  for (let i = 0; i <= short; i++) for (const b of blocksData) if (i < b.length) stream.push(b[i]);
+  for (let i = 0; i < ecc; i++) for (const b of blocksEcc) stream.push(b[i]);
+
+  const size = version * 4 + 17;
+  const dark = Array.from({ length: size }, () => Array(size).fill(false));
+  const fixed = Array.from({ length: size }, () => Array(size).fill(false));
+  const set = (x, y, on) => { if (x >= 0 && y >= 0 && x < size && y < size) { dark[y][x] = on; fixed[y][x] = true; } };
+  for (let i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]]) {
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const ring = Math.max(Math.abs(dx), Math.abs(dy));
+      set(cx + dx, cy + dy, ring !== 2 && ring !== 4);
+    }
+  }
+  if (version > 1) {
+    const count = Math.floor(version / 7) + 2;
+    const step = Math.ceil((version * 4 + 4) / (count * 2 - 2)) * 2;
+    const places = [6, ...Array.from({ length: count - 1 }, (_, i) => size - 7 - (count - 2 - i) * step)];
+    places.forEach((y, i) => places.forEach((x, j) => {
+      if (i === 0 && j === 0 || i === 0 && j === count - 1 || i === count - 1 && j === 0) return;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(x + dx, y + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+    }));
+  }
+  if (version >= 7) {
+    let rest = version;
+    for (let i = 0; i < 12; i++) rest = rest << 1 ^ (rest >> 11) * 0x1f25;
+    const info = version << 12 | rest;
+    for (let i = 0; i < 18; i++) {
+      const a = size - 11 + i % 3, b = Math.floor(i / 3), on = (info >> i & 1) === 1;
+      set(a, b, on);
+      set(b, a, on);
+    }
+  }
+  const format = 0x5412; // កម្រិត M, mask 0
+  const bit = i => (format >> i & 1) === 1;
+  for (let i = 0; i <= 5; i++) set(8, i, bit(i));
+  set(8, 7, bit(6)); set(8, 8, bit(7)); set(7, 8, bit(8));
+  for (let i = 9; i < 15; i++) set(14 - i, 8, bit(i));
+  for (let i = 0; i < 8; i++) set(size - 1 - i, 8, bit(i));
+  for (let i = 8; i < 15; i++) set(8, size - 15 + i, bit(i));
+  set(8, size - 8, true);
+
+  let index = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let step = 0; step < size; step++) for (let j = 0; j < 2; j++) {
+      const x = right - j, y = (right + 1 & 2) === 0 ? size - 1 - step : step;
+      if (fixed[y][x]) continue;
+      const on = index < stream.length * 8 && (stream[index >> 3] >> 7 - (index & 7) & 1) === 1;
+      index++;
+      dark[y][x] = on !== ((x + y) % 2 === 0);
+    }
+  }
+  return dark;
+}
+
+function qrCanvas(text) {
+  const matrix = qrMatrix(text), scale = 10, margin = 4;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = (matrix.length + 2 * margin) * scale;
+  const pen = canvas.getContext('2d');
+  pen.fillStyle = '#fff';
+  pen.fillRect(0, 0, canvas.width, canvas.height);
+  pen.fillStyle = '#000';
+  matrix.forEach((row, y) => row.forEach((on, x) => { if (on) pen.fillRect((x + margin) * scale, (y + margin) * scale, scale, scale); }));
+  return canvas;
+}
 
 // ─── ផ្ទាំង ───
 
@@ -190,7 +326,7 @@ const FIELDS = [
   ['id', 'Machine ID (ឬ RESET-...)', { autocapitalize: 'characters' }],
   ['gmail', 'Gmail', { inputmode: 'email', placeholder: 'example@gmail.com' }],
   ['phone', 'Phone', { type: 'tel', placeholder: '012345678' }],
-  ['telegram', 'Telegram', { placeholder: '@username' }],
+  ['telegram', 'Telegram', { placeholder: '@username ឬលេខ' }],
 ];
 const NAMES = { id: 'Machine ID', gmail: 'Gmail', phone: 'Phone', telegram: 'Telegram' };
 const RULES = { id: 'Machine ID ត្រូវមាន ១៦ តួ (0-9, A-F)', gmail: 'Gmail ត្រូវបញ្ចប់ដោយ @gmail.com', phone: 'Phone មិនត្រឹមត្រូវ ឬនៅទទេ', telegram: 'Telegram ត្រូវជា @username ឬលេខទូរស័ព្ទ' };
@@ -270,7 +406,63 @@ function pasteMessage(text) {
   fill(found);
 }
 
-function card(heading, customer, code, warning) {
+async function shareQr(canvas) {
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+  const file = new File([blob], 'Google-Authenticator-QR.png', { type: 'image/png' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    await navigator.share({ files: [file] }).catch(() => {});
+    return;
+  }
+  const link = element('a', '');
+  link.href = URL.createObjectURL(blob);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+// tg:// បើកកម្មវិធី Telegram ក្នុងទូរស័ព្ទផ្ទាល់ មិនឆ្លងកាត់ Website ទេ ដូច្នេះ Key មិនចេញទៅក្រៅ
+function chatLink(telegram, text) {
+  const to = telegram[0] === '@' ? `domain=${telegram.slice(1)}` : `phone=${telegram.replace(/\D/g, '')}`;
+  return `tg://resolve?${to}&text=${encodeURIComponent(text)}`;
+}
+
+function customerMessage(code, gmail, secret) {
+  return ['🔑 YouTube Downloader 2026', 'Activation Key:', code, '',
+    /^A[45]-/.test(code) ? `១. បញ្ចូល Gmail ${gmail}, Phone និង Telegram ដូចដែលបានផ្ញើមក រួចបិទភ្ជាប់ Key ហើយចុច Activate។` : '១. បិទភ្ជាប់ Key ក្នុងកម្មវិធី ហើយចុច Activate។',
+    '២. បើក Google Authenticator ចុច + > Scan a QR code ហើយ Scan រូប QR (ដូច QR ក្នុងកម្មវិធី)។ បើ Scan មិនបាន វាយ Setup key:', secret,
+    '៣. បញ្ចូលលេខកូដ ៦ ខ្ទង់។', '', 'ត្រូវការកម្មវិធី v1.13.0 ឡើងទៅ។ កុំផ្ញើសារនេះទៅអ្នកដទៃ។'].join('\n');
+}
+
+async function addQr(box, customer, code, open) {
+  const secret = await authenticatorSecret(code);
+  if (!secret) return;
+  const holder = element('div', '', 'qr');
+  const row = element('div', '', 'row');
+  const show = () => {
+    if (holder.firstChild) { holder.replaceChildren(); toggle.textContent = 'បង្ហាញ QR'; return; }
+    const canvas = qrCanvas(authenticatorUri(secret, customer.gmail || customer.id));
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', 'QR Google Authenticator');
+    holder.append(canvas, element('p', `Google Authenticator · ${customer.gmail || customer.id} · មិនប្រើ ${idleDays(code)} ថ្ងៃ សួរលេខកូដ`, 'small'), element('button', 'ផ្ញើ QR', 'send', () => shareQr(canvas)));
+    toggle.textContent = 'លាក់ QR';
+  };
+  const toggle = element('button', 'បង្ហាញ QR', '', show);
+  row.append(toggle);
+  const contacts = [...new Set([customer.telegram, customer.phone].filter(Boolean))];
+  const openChat = to => element('button', `ផ្ញើ Key ទៅ ${to}`, 'send', () => { location.href = chatLink(to, customerMessage(code, customer.gmail, secret)); });
+  row.append(...contacts.slice(0, 1).map(openChat));
+  box.append(row);
+  if (contacts.length > 1) {
+    const second = element('div', '', 'row');
+    second.append(openChat(contacts[1]));
+    box.append(second);
+  }
+  if (contacts.length) box.append(element('p', 'សូមពិនិត្យឈ្មោះក្នុង Telegram មុនផ្ញើ។ បើរកមិនឃើញ ឬជាមនុស្សផ្សេង សូមប្រើលេខទូរស័ព្ទ ឬសុំ @username ពីអតិថិជន។', 'small note-send'));
+  box.append(holder);
+  if (open) show();
+}
+
+function card(heading, customer, code, warning, open) {
   const box = element('div', '', 'card');
   box.append(element('p', heading, 'small'));
   const grid = element('dl', '', 'grid');
@@ -288,6 +480,7 @@ function card(heading, customer, code, warning) {
     row.append(element('button', 'ផ្ញើ (Telegram...)', 'send', () => navigator.share({ text: code }).catch(() => {})));
   }
   box.append(row);
+  addQr(box, customer, code, open);
   return box;
 }
 
@@ -306,7 +499,7 @@ function matchesSearch(r) {
 function showHistory() {
   const all = loadHistory();
   const rows = all.filter(matchesSearch).reverse();
-  $('history').replaceChildren(...rows.slice(0, 50).map(r => card(readable(new Date(r.at)), details(r), r.key)));
+  $('history').replaceChildren(...rows.slice(0, 50).map(r => card(`${readable(new Date(r.at))} · Google Authenticator៖ ${idleDays(r.key)} ថ្ងៃ`, details(r), r.key)));
   if (!rows.length) $('history').append(element('p', all.length ? 'រកមិនឃើញទេ។' : 'មិនទាន់មានប្រវត្តិទេ។', 'small'));
   if (rows.length > 50) $('history').append(element('p', `បង្ហាញ ៥០ ចុងក្រោយ ក្នុងចំណោម ${rows.length}។ សូមស្វែងរក ឬនាំចេញ CSV ដើម្បីមើលទាំងអស់។`, 'small'));
 }
@@ -335,7 +528,7 @@ async function generate() {
   }
   const customers = checked.filter(c => !c.reset).map(({ hwid, gmail, phone, telegram }) => ({ hwid, gmail, phone, telegram }));
   const old = customers.filter(c => !c.phone);
-  if (old.length && !confirm(`គ្មាន Phone និង Telegram សម្រាប់៖\n${old.map(c => c.hwid).join('\n')}\n\nនេះនឹងបង្កើត Key ជំនាន់ចាស់ ដែលប្រើបានយូរបំផុតត្រឹម ${OLD_KEY_LAST_DAY}។ បន្តទេ?`)) return;
+  if (old.length && !confirm(`គ្មាន Phone និង Telegram សម្រាប់៖\n${old.map(c => c.hwid).join('\n')}\n\nនេះនឹងបង្កើត Key ជំនាន់ចាស់ ដែលប្រើបានយូរបំផុតត្រឹម ${OLD_KEY_LAST_DAY} ហើយ Google Authenticator នៅ ${DEFAULT_IDLE_DAYS} ថ្ងៃ។ បន្តទេ?`)) return;
   const history = loadHistory();
   for (const { reset: [hwid, challenge], gmail } of checked.filter(c => c.reset)) {
     const known = [...new Set(history.filter(r => r.hwid === hwid && r.gmail).map(r => r.gmail))];
@@ -346,11 +539,13 @@ async function generate() {
   if (!customers.length) return;
   const now = new Date();
   const end = new Date(now.getTime() + Number($('period').value) * 3600000);
+  // Key កត់ត្រឹមម៉ោង ដូច្នេះបង្គត់ឡើង ដើម្បីកុំឱ្យខ្លីជាងរយៈពេលដែលជ្រើស
+  if (end.getMinutes() || end.getSeconds() || end.getMilliseconds()) end.setHours(end.getHours() + 1, 0, 0, 0);
   const made = [];
-  for (const c of customers) made.push({ ...c, key: await makeKey(sign, c.hwid, stamp(end), c.gmail, c.phone, c.telegram), at: now.getTime() });
+  for (const c of customers) made.push({ ...c, key: await makeKey(sign, c.hwid, stamp(end), c.gmail, c.phone, c.telegram, Number($('idle').value)), at: now.getTime() });
   const limit = `${$('period').selectedOptions[0].text}${$('period').value === '876000' ? '' : ` (ដល់ ${two(end.getDate())}-${two(end.getMonth() + 1)}-${end.getFullYear()} ម៉ោង ${two(end.getHours())}:00)`}`;
-  for (const r of made) $('output').append(card(`សុពលភាព៖ ${limit}`, details(r), r.key,
-    r.key.startsWith('A4-') ? '' : `Key ជំនាន់ចាស់៖ សារនេះគ្មាន Phone និង Telegram ដូច្នេះប្រើបានយូរបំផុតត្រឹម ${OLD_KEY_LAST_DAY}។ សូមឱ្យអតិថិជន Update កម្មវិធី រួចផ្ញើសារថ្មីមក។`));
+  for (const r of made) $('output').append(card(`សុពលភាព៖ ${limit} · Google Authenticator៖ ${idleDays(r.key)} ថ្ងៃ`, details(r), r.key,
+    /^A[45]-/.test(r.key) ? '' : `Key ជំនាន់ចាស់៖ សារនេះគ្មាន Phone និង Telegram ដូច្នេះប្រើបានយូរបំផុតត្រឹម ${OLD_KEY_LAST_DAY}។ សូមឱ្យអតិថិជន Update កម្មវិធី រួចផ្ញើសារថ្មីមក។`, true));
   try {
     localStorage.setItem('history', JSON.stringify([...loadHistory(), ...made]));
   } catch {
@@ -359,12 +554,26 @@ async function generate() {
   showHistory();
 }
 
+// (ប្រភេទ, រយៈពេល, ប្រើបានដល់, ស្ថានភាព) ដូច validity ក្នុង key_generator.py
+function validity(r) {
+  const found = /^(A[2-5])-[0-9A-F]{16}-(\d{4})(\d{2})(\d{2})(\d{2})-/.exec(r.key);
+  if (!found) return ['', '', '', ''];
+  let end = new Date(found[2], found[3] - 1, found[4], found[5]);
+  if (found[1] < 'A4') {
+    const [day, month, year] = OLD_KEY_LAST_DAY.split('-');
+    end = new Date(Math.min(end, new Date(year, month - 1, Number(day) + 1)));
+  }
+  const hours = end > r.at ? Math.max(1, Math.floor((end - r.at) / 3600000)) : 0;
+  const length = hours > 24 * 3650 ? 'Lifetime' : hours >= 24 ? `${Math.round(hours / 24)} ថ្ងៃ` : hours > 0 ? `${hours} ម៉ោង` : '';
+  return [found[1], length, readable(end), end > new Date() ? 'នៅប្រើបាន' : 'ផុតកំណត់'];
+}
+
 function csv(rows) {
   // ="..." ធ្វើឱ្យ Excel ទុកលេខ 0 ខាងមុខ និង @ ជាអក្សរ
   const asText = value => value ? `="${value}"` : '';
   const cell = value => /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
-  const table = [['លេខរៀង', 'Machine ID', 'License Key', 'កាលបរិច្ឆេទបង្កើត', 'Gmail', 'Phone', 'Telegram'],
-    ...rows.map((r, i) => [String(i + 1), r.hwid, r.key, readable(new Date(r.at)), r.gmail, asText(r.phone), asText(r.telegram)])];
+  const table = [['លេខរៀង', 'Machine ID', 'License Key', 'កាលបរិច្ឆេទបង្កើត', 'Gmail', 'Phone', 'Telegram', 'Google Authenticator (ថ្ងៃ)', 'ប្រភេទ Key', 'សុពលភាព', 'ប្រើបានដល់', 'ស្ថានភាព'],
+    ...rows.map((r, i) => [String(i + 1), r.hwid, r.key, readable(new Date(r.at)), r.gmail, asText(r.phone), asText(r.telegram), String(idleDays(r.key)), ...validity(r)])];
   return '\ufeff' + table.map(row => row.map(cell).join(',')).join('\r\n') + '\r\n';
 }
 
@@ -467,6 +676,11 @@ $('generate').onclick = async () => {
   try { await generate(); } catch (error) { $('error').textContent = `បង្កើតមិនបាន៖ ${error.message || error.name}`; }
   $('generate').disabled = false;
 };
+const showIdleNote = () => {
+  $('idleNote').textContent = `បើអតិថិជនមិនប្រើកម្មវិធី ${$('idle').value} ថ្ងៃ វានឹងសួរលេខកូដ ៦ ខ្ទង់ពី Google Authenticator។ ដើម្បីប្រើ Key និង QR នេះ អតិថិជនត្រូវការកម្មវិធី v1.13.0 ឡើងទៅ។`;
+};
+$('idle').onchange = showIdleNote;
+showIdleNote();
 $('add').onclick = () => addBlock().inputs.id.focus();
 for (const name of SEARCHES) $(`search-${name}`).oninput = showHistory;
 $('export').onclick = exportCsv;
