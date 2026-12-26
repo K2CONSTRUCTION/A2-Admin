@@ -73,8 +73,8 @@ header button { width: 46px; margin: 0; padding: 0; }
 <p id="message" class="bad" role="alert"></p>
 
 <main id="app" hidden>
-  <label for="customers">១. បិទភ្ជាប់សាររបស់អតិថិជន (Machine ID និង Gmail ឬ RESET-...)</label>
-  <textarea id="customers" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="ម្នាក់មួយបន្ទាត់៖&#10;Machine ID | example@gmail.com"></textarea>
+  <label for="customers">១. បិទភ្ជាប់សាររបស់អតិថិជនទាំងមូល (ឬ RESET-...)</label>
+  <textarea id="customers" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="ម្នាក់មួយបន្ទាត់៖&#10;Machine ID | Gmail: example@gmail.com | Phone: 012345678 | Telegram: @username"></textarea>
   <div class="row"><button id="paste" type="button">បិទភ្ជាប់ (Paste)</button><button id="clear" type="button">សម្អាត (Clear)</button></div>
   <label for="period">២. រយៈពេលសុពលភាព</label>
   <select id="period">
@@ -87,11 +87,11 @@ header button { width: 46px; margin: 0; padding: 0; }
   <div id="output" aria-live="polite"></div>
 
   <h2>ប្រវត្តិក្នុងទូរស័ព្ទនេះ</h2>
-  <label for="search">ស្វែងរកតាម Machine ID ឬ Gmail</label>
+  <label for="search">ស្វែងរកតាម Machine ID, Gmail, Phone ឬ Telegram</label>
   <input id="search" type="search" autocapitalize="off" autocorrect="off" spellcheck="false">
   <div id="history"></div>
   <div class="row"><button id="export" type="button">នាំចេញ Excel (CSV)</button><button id="delete" type="button" class="danger">លុបប្រវត្តិ</button></div>
 </main>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

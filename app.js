@@ -3,6 +3,7 @@
 // ឯកសារនេះជាសាធារណៈ៖ គ្មានសម្ងាត់ទេ។ Private Key ចូលមកតាមកូដភ្ជាប់ពី phone_key.py ដែលបានអ៊ិនគ្រីប។
 const PUBLIC_KEY = '9d6e036edacb0ad9526aaeae55c69fdce92c47a777d4259d42c50673565a13ae';
 const ITERATIONS = 1000000; // ត្រូវដូច phone_key.py
+const OLD_KEY_LAST_DAY = '26-03-2027'; // ត្រូវដូច LEGACY_END ក្នុង license_key.py (ថ្ងៃមុនវា)
 const LOCK_AFTER = 5 * 60 * 1000;
 
 const $ = id => document.getElementById(id);
@@ -89,14 +90,40 @@ function cleanGmail(text) {
   return /^[a-z0-9][a-z0-9._+-]*@gmail\.com$/.test(gmail) ? gmail : '';
 }
 
+// 012 345 678, 12345678 និង +855 12-345-678 គឺលេខតែមួយ
+function cleanPhone(text) {
+  text = text.replace(/[០-៩]/g, d => d.charCodeAt(0) - 0x17e0).replace(/[\s().-]/g, '').replace(/^00/, '+');
+  if (!/^\+?[0-9]+$/.test(text)) return '';
+  let digits = text.replace('+', '');
+  if (text[0] !== '+' && (digits[0] === '0' || digits.length <= 9)) digits = '855' + digits;
+  digits = digits.replace(/^8550/, '855');
+  return /^(?:855[1-9][0-9]{7,8}|(?!855|0)[0-9]{8,15})$/.test(digits) ? '+' + digits : '';
+}
+
+function cleanTelegram(text) {
+  const name = text.replace(/\s+/g, '').replace(/^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\/|^@/i, '').replace(/\/+$/, '');
+  return /^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(name) ? '@' + name.toLowerCase() : cleanPhone(text);
+}
+
+function readContact(line) {
+  const phone = /\bPhone:([^|]*)/i.exec(line);
+  const telegram = /\bTelegram:([^|)]*)/i.exec(line);
+  return { phone: phone ? cleanPhone(phone[1]) : '', telegram: telegram ? cleanTelegram(telegram[1]) : '' };
+}
+
 function parseCustomers(text) {
   const customers = [], wrong = [];
   for (const line of text.split('\n').map(l => l.trim()).filter(Boolean)) {
     const email = /[^\s|():,;]+@[^\s|():,;]+/.exec(line);
     const gmail = email ? cleanGmail(email[0]) : '';
-    const rest = email ? line.split(email[0]).join(' ') : line;
+    // Telegram: @username មិនមែនជា Email ឬ Machine ID ទេ
+    const plain = line.replace(/\bTelegram:\s*@\w*/gi, '');
+    const rest = email ? plain.split(email[0]).join(' ') : plain;
     const ids = rest.match(/(?<![0-9A-Za-z])[0-9A-Fa-f]{16}(?![0-9A-Za-z])/g) || [];
-    if (ids.length === 1 && Boolean(gmail) === line.includes('@')) customers.push([ids[0].toUpperCase(), gmail]);
+    const { phone, telegram } = readContact(line);
+    // បើសារមាន Phone ឬ Telegram ត្រូវត្រឹមត្រូវទាំង ៣ កុំឱ្យចេញ Key ជំនាន់ចាស់ដោយស្ងាត់ៗ
+    const complete = Boolean(gmail && phone && telegram) || !/\b(?:Phone|Telegram):/i.test(line);
+    if (ids.length === 1 && Boolean(gmail) === plain.includes('@') && complete) customers.push({ hwid: ids[0].toUpperCase(), gmail, phone, telegram });
     else if (ids.length || line.includes('@') || !line.includes(' ') || /[0-9A-Fa-f]{8,}/.test(line)) wrong.push(line);
   }
   return { customers, wrong };
@@ -110,9 +137,10 @@ const two = n => String(n).padStart(2, '0');
 const stamp = d => `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}${two(d.getHours())}`;
 const readable = d => `${two(d.getDate())}-${two(d.getMonth() + 1)}-${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}`;
 
-async function makeKey(sign, hwid, expiry, gmail) {
-  const head = `${gmail ? 'A3' : 'A2'}-${hwid}-${expiry}`;
-  return `${head}-${await sign(gmail ? `${head}-${gmail}` : head)}`;
+async function makeKey(sign, hwid, expiry, gmail, phone, telegram) {
+  const full = Boolean(gmail && phone && telegram);
+  const head = `${full ? 'A4' : gmail ? 'A3' : 'A2'}-${hwid}-${expiry}`;
+  return `${head}-${await sign(full ? [head, gmail, phone, telegram].join('|') : gmail ? `${head}-${gmail}` : head)}`;
 }
 
 const makeReset = async (sign, hwid, challenge) => 'RC-' + await sign(`RESET-${hwid}-${challenge}`);
@@ -152,12 +180,16 @@ function card(lines, code, warning) {
   return box;
 }
 
+const contact = r => [`Phone: ${r.phone || '-'}`, `Telegram: ${r.telegram || '-'}`];
+
 function showHistory() {
   const query = $('search').value.trim().toLowerCase();
+  // លេខក្នុងប្រវត្តិជា +855... ដូច្នេះ 012 345 678 ត្រូវស្វែងរកដោយគ្មាន 0 ខាងមុខ
+  const phone = query.replace(/(\d)[\s-]+(?=\d)/g, '$1').replace(/^0(?=\d)/, '');
   const all = loadHistory();
-  const rows = all.filter(r => (r.hwid + ' ' + r.gmail).toLowerCase().includes(query)).reverse();
+  const rows = all.filter(r => [r.hwid, r.gmail, r.telegram].join(' ').toLowerCase().includes(query) || (r.phone || '').includes(phone)).reverse();
   $('history').replaceChildren(...rows.slice(0, 50).map(r =>
-    card([readable(new Date(r.at)), `Machine ID: ${r.hwid}`, `Gmail: ${r.gmail || '-'}`], r.key)));
+    card([readable(new Date(r.at)), `Machine ID: ${r.hwid}`, `Gmail: ${r.gmail || '-'}`, ...contact(r)], r.key)));
   if (!rows.length) $('history').append(element('p', all.length ? 'រកមិនឃើញទេ។' : 'មិនទាន់មានប្រវត្តិទេ។', 'small'));
   if (rows.length > 50) $('history').append(element('p', `បង្ហាញ ៥០ ចុងក្រោយ ក្នុងចំណោម ${rows.length}។ សូមស្វែងរក ឬនាំចេញ CSV ដើម្បីមើលទាំងអស់។`, 'small'));
 }
@@ -180,15 +212,16 @@ async function generate() {
   }
   const { customers, wrong } = parseCustomers(text);
   if (wrong.length || !customers.length) {
-    $('error').textContent = 'Machine ID ត្រូវមាន ១៦ តួ (0-9, A-F) ហើយ Gmail ត្រូវបញ្ចប់ដោយ @gmail.com៖\n' + (wrong.length ? wrong.join('\n') : text.trim());
+    $('error').textContent = 'Machine ID ត្រូវមាន ១៦ តួ (0-9, A-F) Gmail ត្រូវបញ្ចប់ដោយ @gmail.com ហើយ Phone និង Telegram ត្រូវត្រឹមត្រូវ៖\n' + (wrong.length ? wrong.join('\n') : text.trim());
     return;
   }
   const now = new Date();
   const end = new Date(now.getTime() + Number($('period').value) * 3600000);
   const made = [];
-  for (const [hwid, gmail] of customers) made.push({ hwid, gmail, key: await makeKey(sign, hwid, stamp(end), gmail), at: now.getTime() });
+  for (const c of customers) made.push({ ...c, key: await makeKey(sign, c.hwid, stamp(end), c.gmail, c.phone, c.telegram), at: now.getTime() });
   const limit = `${$('period').selectedOptions[0].text}${$('period').value === '876000' ? '' : ` (ដល់ ${two(end.getDate())}-${two(end.getMonth() + 1)}-${end.getFullYear()} ម៉ោង ${two(end.getHours())}:00)`}`;
-  for (const r of made) $('output').append(card([`Machine ID: ${r.hwid}`, `Gmail: ${r.gmail || 'មិនភ្ជាប់ Gmail'}`, `សុពលភាព៖ ${limit}`], r.key));
+  for (const r of made) $('output').append(card([`Machine ID: ${r.hwid}`, `Gmail: ${r.gmail || 'មិនភ្ជាប់ Gmail'}`, ...contact(r), `សុពលភាព៖ ${limit}`], r.key,
+    r.key.startsWith('A4-') ? '' : `Key ជំនាន់ចាស់៖ សារនេះគ្មាន Phone និង Telegram ដូច្នេះប្រើបានយូរបំផុតត្រឹម ${OLD_KEY_LAST_DAY}។ សូមឱ្យអតិថិជន Update កម្មវិធី រួចផ្ញើសារថ្មីមក។`));
   try {
     localStorage.setItem('history', JSON.stringify([...loadHistory(), ...made]));
   } catch {
@@ -198,9 +231,11 @@ async function generate() {
 }
 
 function csv(rows) {
+  // ="..." ធ្វើឱ្យ Excel ទុកលេខ 0 ខាងមុខ និង @ ជាអក្សរ
+  const asText = value => value ? `="${value}"` : '';
   const cell = value => /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
-  const table = [['លេខរៀង', 'Machine ID', 'License Key', 'កាលបរិច្ឆេទបង្កើត', 'Gmail'],
-    ...rows.map((r, i) => [String(i + 1), r.hwid, r.key, readable(new Date(r.at)), r.gmail])];
+  const table = [['លេខរៀង', 'Machine ID', 'License Key', 'កាលបរិច្ឆេទបង្កើត', 'Gmail', 'Phone', 'Telegram'],
+    ...rows.map((r, i) => [String(i + 1), r.hwid, r.key, readable(new Date(r.at)), r.gmail, asText(r.phone), asText(r.telegram)])];
   return '\ufeff' + table.map(row => row.map(cell).join(',')).join('\r\n') + '\r\n';
 }
 
