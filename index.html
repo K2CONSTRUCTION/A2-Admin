@@ -43,6 +43,18 @@ header button { width: 46px; margin: 0; padding: 0; }
 .key { font: 600 14px/1.5 ui-monospace, Menlo, Consolas, monospace; color: var(--outfg); background: var(--out); border: 1px solid var(--outline); border-radius: 8px; padding: 10px; margin: 8px 0 0; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
 .note { color: var(--warn); overflow-wrap: anywhere; white-space: pre-line; }
 .bad { color: var(--bad); overflow-wrap: anywhere; white-space: pre-line; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0; }
+.grid > * { min-width: 0; }
+.grid label { margin: 0; }
+.grid input { margin-top: 4px; }
+.wide { grid-column: 1 / -1; }
+.customer { margin-top: 14px; }
+.customer + .customer { border-top: 1px solid var(--border); padding-top: 10px; }
+.customer-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; margin-bottom: 6px; }
+.customer-head button { width: 46px; margin: 0; padding: 0; }
+input[aria-invalid] { border: 2px solid var(--bad); }
+dt { font-size: 13px; color: var(--label); }
+dd { margin: 0; overflow-wrap: anywhere; }
 .small { font-size: 14px; color: var(--label); }
 </style>
 </head>
@@ -73,9 +85,11 @@ header button { width: 46px; margin: 0; padding: 0; }
 <p id="message" class="bad" role="alert"></p>
 
 <main id="app" hidden>
-  <label for="customers">១. បិទភ្ជាប់សាររបស់អតិថិជនទាំងមូល (ឬ RESET-...)</label>
-  <textarea id="customers" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="ម្នាក់មួយបន្ទាត់៖&#10;Machine ID | Gmail: example@gmail.com | Phone: 012345678 | Telegram: @username"></textarea>
-  <div class="row"><button id="paste" type="button">បិទភ្ជាប់ (Paste)</button><button id="clear" type="button">សម្អាត (Clear)</button></div>
+  <h2>១. ព័ត៌មានអតិថិជន</h2>
+  <button id="paste" type="button">បិទភ្ជាប់សារអតិថិជន (Paste)</button>
+  <p class="small">សារទាំងមូលនឹងបំបែកចូលប្រអប់នីមួយៗដោយស្វ័យប្រវត្តិ។</p>
+  <div id="customers"></div>
+  <div class="row"><button id="add" type="button">+ បន្ថែមអតិថិជន</button><button id="clear" type="button">សម្អាត (Clear)</button></div>
   <label for="period">២. រយៈពេលសុពលភាព</label>
   <select id="period">
     <option value="1">១ ម៉ោង</option><option value="6">៦ ម៉ោង</option><option value="12">១២ ម៉ោង</option>
@@ -87,11 +101,16 @@ header button { width: 46px; margin: 0; padding: 0; }
   <div id="output" aria-live="polite"></div>
 
   <h2>ប្រវត្តិក្នុងទូរស័ព្ទនេះ</h2>
-  <label for="search">ស្វែងរកតាម Machine ID, Gmail, Phone ឬ Telegram</label>
-  <input id="search" type="search" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <p class="small">ស្វែងរក៖ បំពេញប្រអប់ណាមួយ</p>
+  <div class="grid">
+    <label>Machine ID<input id="search-id" type="search" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label>Gmail<input id="search-gmail" type="search" inputmode="email" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label>Phone<input id="search-phone" type="search" inputmode="tel" autocorrect="off" spellcheck="false"></label>
+    <label>Telegram<input id="search-telegram" type="search" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+  </div>
   <div id="history"></div>
   <div class="row"><button id="export" type="button">នាំចេញ Excel (CSV)</button><button id="delete" type="button" class="danger">លុបប្រវត្តិ</button></div>
 </main>
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

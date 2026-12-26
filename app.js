@@ -83,7 +83,7 @@ function base32(data) {
   return bits ? text + alphabet[value << (5 - bits) & 31] : text;
 }
 
-// ─── Key (ដូច license_key.py និង parse_customers ក្នុង key_generator.py) ───
+// ─── Key (ដូច license_key.py) ───
 
 function cleanGmail(text) {
   const gmail = text.replace(/\s+/g, '').toLowerCase();
@@ -105,32 +105,52 @@ function cleanTelegram(text) {
   return /^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(name) ? '@' + name.toLowerCase() : cleanPhone(text);
 }
 
-function readContact(line) {
-  const phone = /\bPhone:([^|]*)/i.exec(line);
-  const telegram = /\bTelegram:([^|)]*)/i.exec(line);
-  return { phone: phone ? cleanPhone(phone[1]) : '', telegram: telegram ? cleanTelegram(telegram[1]) : '' };
-}
-
-function parseCustomers(text) {
-  const customers = [], wrong = [];
-  for (const line of text.split('\n').map(l => l.trim()).filter(Boolean)) {
-    const email = /[^\s|():,;]+@[^\s|():,;]+/.exec(line);
-    const gmail = email ? cleanGmail(email[0]) : '';
-    // Telegram: @username មិនមែនជា Email ឬ Machine ID ទេ
-    const plain = line.replace(/\bTelegram:\s*@\w*/gi, '');
-    const rest = email ? plain.split(email[0]).join(' ') : plain;
-    const ids = rest.match(/(?<![0-9A-Za-z])[0-9A-Fa-f]{16}(?![0-9A-Za-z])/g) || [];
-    const { phone, telegram } = readContact(line);
-    // បើសារមាន Phone ឬ Telegram ត្រូវត្រឹមត្រូវទាំង ៣ កុំឱ្យចេញ Key ជំនាន់ចាស់ដោយស្ងាត់ៗ
-    const complete = Boolean(gmail && phone && telegram) || !/\b(?:Phone|Telegram):/i.test(line);
-    if (ids.length === 1 && Boolean(gmail) === plain.includes('@') && complete) customers.push({ hwid: ids[0].toUpperCase(), gmail, phone, telegram });
-    else if (ids.length || line.includes('@') || !line.includes(' ') || /[0-9A-Fa-f]{8,}/.test(line)) wrong.push(line);
+// បំបែកសារអតិថិជនទៅតាមប្រអប់។ តម្លៃខុសក៏ដាក់ក្នុងប្រអប់ដែរ ដើម្បីឱ្យ Admin ឃើញ និងកែ
+function readLine(line) {
+  const found = {};
+  let rest = line.replace(/[`*]/g, '');
+  for (const [name, label] of [['phone', 'Phone'], ['telegram', 'Telegram']]) {
+    rest = rest.replace(new RegExp(`\\b${label}\\s*:(.*?)(?=\\||$|\\b(?:Phone|Telegram|Gmail|Machine ID)\\s*:)`, 'i'), (_, value) => {
+      found[name] = (name === 'telegram' ? value.split(')')[0] : value).trim();
+      return ' ';
+    });
   }
-  return { customers, wrong };
+  const email = /[^\s|():,;]+@[^\s|():,;]+/.exec(rest);
+  if (email) {
+    found.gmail = email[0];
+    rest = rest.split(email[0]).join(' ');
+  }
+  const ids = rest.match(/RESET-[0-9A-F]{16}-[0-9A-F]{8}(?![0-9A-F])/gi)
+    || rest.match(/(?<![0-9A-Za-z])[0-9A-Fa-f]{16}(?![0-9A-Za-z])/g)
+    || rest.match(/[0-9A-Za-z]*[0-9A-Fa-f]{8}[0-9A-Za-z]*/g);
+  if (ids) found.id = ids.join(' ').toUpperCase();
+  return found;
 }
 
-function parseResets(text) {
-  return [...text.toUpperCase().matchAll(/RESET-([0-9A-F]{16})-([0-9A-F]{8})(?![0-9A-F])/g)].map(m => [m[1], m[2]]);
+function parseMessage(text) {
+  const customers = [];
+  let current = null;
+  for (const line of text.split(/[\r\n]+/)) {
+    const found = Object.entries(readLine(line)).filter(([, value]) => value);
+    if (!found.length) continue;
+    // ព័ត៌មានអាចនៅបន្ទាត់ផ្សេងគ្នា; អ្វីដែលមានរួចហើយ មានន័យថាជាអតិថិជនបន្ទាប់
+    if (!current || found.some(([name]) => current[name])) customers.push(current = {});
+    Object.assign(current, Object.fromEntries(found));
+  }
+  return customers;
+}
+
+// អ្វីដែល Admin ដាក់ក្នុងប្រអប់ -> តម្លៃសម្រាប់ចុះហត្ថលេខា និងឈ្មោះប្រអប់ដែលខុស
+function checkCustomer(raw) {
+  const id = raw.id.replace(/\s+/g, '').toUpperCase();
+  const reset = /^RESET-([0-9A-F]{16})-([0-9A-F]{8})$/.exec(id);
+  if (reset) return { reset: [reset[1], reset[2]], gmail: cleanGmail(raw.gmail), wrong: [] };
+  const c = { hwid: id, gmail: cleanGmail(raw.gmail), phone: cleanPhone(raw.phone), telegram: cleanTelegram(raw.telegram) };
+  // មាន Phone ឬ Telegram ត្រូវគ្រប់ទាំង ៣ កុំឱ្យចេញ Key ជំនាន់ចាស់ដោយស្ងាត់ៗ
+  const full = Boolean(raw.phone || raw.telegram);
+  const wrong = ['gmail', 'phone', 'telegram'].filter(name => !c[name] && (raw[name] || full));
+  if (!/^[0-9A-F]{16}$/.test(id)) wrong.unshift('id');
+  return { ...c, wrong };
 }
 
 const two = n => String(n).padStart(2, '0');
@@ -166,9 +186,100 @@ async function copy(text, button) {
   setTimeout(() => { button.textContent = label; }, 1500);
 }
 
-function card(lines, code, warning) {
+const FIELDS = [
+  ['id', 'Machine ID (ឬ RESET-...)', { autocapitalize: 'characters' }],
+  ['gmail', 'Gmail', { inputmode: 'email', placeholder: 'example@gmail.com' }],
+  ['phone', 'Phone', { type: 'tel', placeholder: '012345678' }],
+  ['telegram', 'Telegram', { placeholder: '@username' }],
+];
+const NAMES = { id: 'Machine ID', gmail: 'Gmail', phone: 'Phone', telegram: 'Telegram' };
+const RULES = { id: 'Machine ID ត្រូវមាន ១៦ តួ (0-9, A-F)', gmail: 'Gmail ត្រូវបញ្ចប់ដោយ @gmail.com', phone: 'Phone មិនត្រឹមត្រូវ ឬនៅទទេ', telegram: 'Telegram ត្រូវជា @username ឬលេខទូរស័ព្ទ' };
+let blocks = [];
+
+function addBlock() {
+  const node = element('div', '', 'customer');
+  const head = element('div', '', 'customer-head');
+  const title = element('span', '');
+  const block = { node, title, inputs: {} };
+  block.remove = element('button', '✕', '', () => {
+    blocks = blocks.filter(b => b !== block);
+    node.remove();
+    numberBlocks();
+  });
+  head.append(title, block.remove);
+  const grid = element('div', '', 'grid');
+  for (const [name, text, attributes] of FIELDS) {
+    const label = element('label', text);
+    const input = document.createElement('input');
+    for (const [key, value] of Object.entries({ autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', ...attributes })) input.setAttribute(key, value);
+    input.oninput = () => input.removeAttribute('aria-invalid');
+    input.onpaste = event => {
+      const text = event.clipboardData ? event.clipboardData.getData('text') : '';
+      const found = parseMessage(text);
+      const single = found.length === 1 && Object.keys(found[0]).length === 1;
+      if (!found.length || single && !/[:\r\n]./.test(text.trim())) return;
+      event.preventDefault();
+      fill(found, block);
+    };
+    label.append(input);
+    if (name === 'id' || name === 'gmail') label.className = 'wide';
+    grid.append(label);
+    block.inputs[name] = input;
+  }
+  node.append(head, grid);
+  $('customers').append(node);
+  blocks.push(block);
+  numberBlocks();
+  return block;
+}
+
+function numberBlocks() {
+  blocks.forEach((b, i) => {
+    b.title.textContent = `អតិថិជនទី ${i + 1}`;
+    b.title.parentNode.hidden = blocks.length < 2;
+    b.remove.setAttribute('aria-label', `ដកអតិថិជនទី ${i + 1} ចេញ`);
+  });
+}
+
+function clearBlocks() {
+  blocks = [];
+  $('customers').replaceChildren();
+  addBlock();
+}
+
+const readBlock = b => Object.fromEntries(Object.entries(b.inputs).map(([name, input]) => [name, input.value.trim()]));
+const isEmpty = b => Object.values(readBlock(b)).every(value => !value);
+
+function fill(customers, target) {
+  const free = target ? [target] : blocks.filter(isEmpty);
+  for (const customer of customers) {
+    const block = free.shift() || addBlock();
+    for (const [name, input] of Object.entries(block.inputs)) {
+      // សារដែលមាន Machine ID ជាអតិថិជនថ្មី កុំឱ្យនៅសល់ព័ត៌មានអតិថិជនមុន
+      if (customer.id || customer[name]) input.value = customer[name] || '';
+      input.removeAttribute('aria-invalid');
+    }
+  }
+}
+
+function pasteMessage(text) {
+  const found = parseMessage(text);
+  $('error').textContent = found.length ? '' : 'រកមិនឃើញព័ត៌មានអតិថិជនក្នុងសារដែលបានចម្លងទេ។ សូមបំពេញប្រអប់ដោយដៃ។';
+  if (!found.length) return;
+  if (!blocks.some(isEmpty)) clearBlocks();
+  fill(found);
+}
+
+function card(heading, customer, code, warning) {
   const box = element('div', '', 'card');
-  for (const line of lines) box.append(element('p', line, 'small'));
+  box.append(element('p', heading, 'small'));
+  const grid = element('dl', '', 'grid');
+  for (const [name, value] of Object.entries(customer)) {
+    const cell = element('div', '', name === 'id' || name === 'gmail' ? 'wide' : '');
+    cell.append(element('dt', NAMES[name]), element('dd', value || '-'));
+    grid.append(cell);
+  }
+  box.append(grid);
   if (warning) box.append(element('p', warning, 'note'));
   box.append(element('div', code, 'key'));
   const row = element('div', '', 'row');
@@ -180,16 +291,22 @@ function card(lines, code, warning) {
   return box;
 }
 
-const contact = r => [`Phone: ${r.phone || '-'}`, `Telegram: ${r.telegram || '-'}`];
+const details = r => ({ id: r.hwid, gmail: r.gmail, phone: r.phone, telegram: r.telegram });
+const SEARCHES = ['id', 'gmail', 'phone', 'telegram'];
+
+function matchesSearch(r) {
+  const query = Object.fromEntries(SEARCHES.map(name => [name, $(`search-${name}`).value.replace(/\s+/g, '').toLowerCase()]));
+  // លេខក្នុងប្រវត្តិជា +855... ដូច្នេះ 012 345 678 ត្រូវស្វែងរកដោយគ្មាន 0 ខាងមុខ
+  const digits = text => text.replace(/[០-៩]/g, d => d.charCodeAt(0) - 0x17e0).replace(/[().-]/g, '').replace(/^0(?=\d)/, '');
+  const has = (value, part) => (value || '').toLowerCase().includes(part);
+  return has(r.hwid, query.id) && has(r.gmail, query.gmail) && has(r.phone, digits(query.phone))
+    && (has(r.telegram, query.telegram) || /^[+\d០-៩]/.test(query.telegram) && has(r.telegram, digits(query.telegram)));
+}
 
 function showHistory() {
-  const query = $('search').value.trim().toLowerCase();
-  // លេខក្នុងប្រវត្តិជា +855... ដូច្នេះ 012 345 678 ត្រូវស្វែងរកដោយគ្មាន 0 ខាងមុខ
-  const phone = query.replace(/(\d)[\s-]+(?=\d)/g, '$1').replace(/^0(?=\d)/, '');
   const all = loadHistory();
-  const rows = all.filter(r => [r.hwid, r.gmail, r.telegram].join(' ').toLowerCase().includes(query) || (r.phone || '').includes(phone)).reverse();
-  $('history').replaceChildren(...rows.slice(0, 50).map(r =>
-    card([readable(new Date(r.at)), `Machine ID: ${r.hwid}`, `Gmail: ${r.gmail || '-'}`, ...contact(r)], r.key)));
+  const rows = all.filter(matchesSearch).reverse();
+  $('history').replaceChildren(...rows.slice(0, 50).map(r => card(readable(new Date(r.at)), details(r), r.key)));
   if (!rows.length) $('history').append(element('p', all.length ? 'រកមិនឃើញទេ។' : 'មិនទាន់មានប្រវត្តិទេ។', 'small'));
   if (rows.length > 50) $('history').append(element('p', `បង្ហាញ ៥០ ចុងក្រោយ ក្នុងចំណោម ${rows.length}។ សូមស្វែងរក ឬនាំចេញ CSV ដើម្បីមើលទាំងអស់។`, 'small'));
 }
@@ -197,30 +314,42 @@ function showHistory() {
 async function generate() {
   $('error').textContent = '';
   $('output').replaceChildren();
-  const text = $('customers').value;
   const sign = signer;
-  const resets = parseResets(text);
-  if (resets.length) {
-    const history = loadHistory();
-    for (const [hwid, challenge] of resets) {
-      const known = [...new Set(history.filter(r => r.hwid === hwid && r.gmail).map(r => r.gmail))];
-      const code = await makeReset(sign, hwid, challenge);
-      $('output').append(card(['លេខកូដដោះសោ Google Authenticator (ប្រើបានតែម្តង)', `Machine ID: ${hwid}`], code,
-        `មុនផ្ញើ សូមប្រាកដថាអ្នកសុំជាម្ចាស់ពិត។ Gmail ក្នុងប្រវត្តិទូរស័ព្ទនេះ៖ ${known.join(', ') || 'គ្មាន (អាចមានក្នុងប្រវត្តិលើកុំព្យូទ័រ)'}`));
+  const used = blocks.filter(b => !isEmpty(b));
+  if (!used.length) {
+    $('error').textContent = 'សូមបិទភ្ជាប់សារអតិថិជន ឬបំពេញ Machine ID ជាមុនសិន។';
+    return;
+  }
+  const checked = used.map(b => checkCustomer(readBlock(b)));
+  const problems = [];
+  checked.forEach((c, i) => {
+    for (const input of Object.values(used[i].inputs)) input.removeAttribute('aria-invalid');
+    for (const name of c.wrong) {
+      used[i].inputs[name].setAttribute('aria-invalid', 'true');
+      problems.push((blocks.length > 1 ? `អតិថិជនទី ${blocks.indexOf(used[i]) + 1}៖ ` : '') + RULES[name]);
     }
+  });
+  if (problems.length) {
+    $('error').textContent = problems.join('\n');
     return;
   }
-  const { customers, wrong } = parseCustomers(text);
-  if (wrong.length || !customers.length) {
-    $('error').textContent = 'Machine ID ត្រូវមាន ១៦ តួ (0-9, A-F) Gmail ត្រូវបញ្ចប់ដោយ @gmail.com ហើយ Phone និង Telegram ត្រូវត្រឹមត្រូវ៖\n' + (wrong.length ? wrong.join('\n') : text.trim());
-    return;
+  const customers = checked.filter(c => !c.reset).map(({ hwid, gmail, phone, telegram }) => ({ hwid, gmail, phone, telegram }));
+  const old = customers.filter(c => !c.phone);
+  if (old.length && !confirm(`គ្មាន Phone និង Telegram សម្រាប់៖\n${old.map(c => c.hwid).join('\n')}\n\nនេះនឹងបង្កើត Key ជំនាន់ចាស់ ដែលប្រើបានយូរបំផុតត្រឹម ${OLD_KEY_LAST_DAY}។ បន្តទេ?`)) return;
+  const history = loadHistory();
+  for (const { reset: [hwid, challenge], gmail } of checked.filter(c => c.reset)) {
+    const known = [...new Set(history.filter(r => r.hwid === hwid && r.gmail).map(r => r.gmail))];
+    const code = await makeReset(sign, hwid, challenge);
+    $('output').append(card('លេខកូដដោះសោ Google Authenticator (ប្រើបានតែម្តង)', { id: hwid, gmail }, code,
+      `មុនផ្ញើ សូមប្រាកដថាអ្នកសុំជាម្ចាស់ពិត។ Gmail ក្នុងប្រវត្តិទូរស័ព្ទនេះ៖ ${known.join(', ') || 'គ្មាន (អាចមានក្នុងប្រវត្តិលើកុំព្យូទ័រ)'}`));
   }
+  if (!customers.length) return;
   const now = new Date();
   const end = new Date(now.getTime() + Number($('period').value) * 3600000);
   const made = [];
   for (const c of customers) made.push({ ...c, key: await makeKey(sign, c.hwid, stamp(end), c.gmail, c.phone, c.telegram), at: now.getTime() });
   const limit = `${$('period').selectedOptions[0].text}${$('period').value === '876000' ? '' : ` (ដល់ ${two(end.getDate())}-${two(end.getMonth() + 1)}-${end.getFullYear()} ម៉ោង ${two(end.getHours())}:00)`}`;
-  for (const r of made) $('output').append(card([`Machine ID: ${r.hwid}`, `Gmail: ${r.gmail || 'មិនភ្ជាប់ Gmail'}`, ...contact(r), `សុពលភាព៖ ${limit}`], r.key,
+  for (const r of made) $('output').append(card(`សុពលភាព៖ ${limit}`, details(r), r.key,
     r.key.startsWith('A4-') ? '' : `Key ជំនាន់ចាស់៖ សារនេះគ្មាន Phone និង Telegram ដូច្នេះប្រើបានយូរបំផុតត្រឹម ${OLD_KEY_LAST_DAY}។ សូមឱ្យអតិថិជន Update កម្មវិធី រួចផ្ញើសារថ្មីមក។`));
   try {
     localStorage.setItem('history', JSON.stringify([...loadHistory(), ...made]));
@@ -265,7 +394,8 @@ function render() {
 
 function lock() {
   signer = null;
-  $('customers').value = $('search').value = '';
+  clearBlocks();
+  for (const name of SEARCHES) $(`search-${name}`).value = '';
   $('output').replaceChildren();
   $('history').replaceChildren();
   $('error').textContent = $('message').textContent = '';
@@ -320,10 +450,16 @@ $('forget').onclick = () => {
 $('lock').onclick = lock;
 $('copy-link').onclick = event => copy(savedLink(), event.currentTarget);
 $('paste').onclick = async () => {
-  try { $('customers').value = await navigator.clipboard.readText(); } catch { $('customers').focus(); }
+  let text;
+  try { text = await navigator.clipboard.readText(); } catch {
+    $('error').textContent = 'មិនអាចអាន Clipboard បានទេ។ សូមចុចឱ្យជាប់ក្នុងប្រអប់ Machine ID រួចជ្រើស Paste។';
+    return;
+  }
+  pasteMessage(text);
 };
 $('clear').onclick = () => {
-  $('customers').value = $('error').textContent = '';
+  clearBlocks();
+  $('error').textContent = '';
   $('output').replaceChildren();
 };
 $('generate').onclick = async () => {
@@ -331,7 +467,8 @@ $('generate').onclick = async () => {
   try { await generate(); } catch (error) { $('error').textContent = `បង្កើតមិនបាន៖ ${error.message || error.name}`; }
   $('generate').disabled = false;
 };
-$('search').oninput = showHistory;
+$('add').onclick = () => addBlock().inputs.id.focus();
+for (const name of SEARCHES) $(`search-${name}`).oninput = showHistory;
 $('export').onclick = exportCsv;
 $('delete').onclick = () => {
   if (!confirm('លុបប្រវត្តិទាំងអស់ក្នុងទូរស័ព្ទនេះ? មិនអាចយកមកវិញបានទេ។')) return;
@@ -348,4 +485,5 @@ document.addEventListener('visibilitychange', () => {
   else if (signer && Date.now() - hiddenAt > LOCK_AFTER) lock();
 });
 window.addEventListener('hashchange', lock);
+clearBlocks();
 render();
